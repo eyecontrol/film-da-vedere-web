@@ -71,7 +71,7 @@
     const date = val(b, 'date').slice(0, 10);
     const y = parseInt(val(b, 'y') || date.slice(0, 4), 10) || '';
     return {
-      src: 'wd:' + id, k: 'film', t, y, g: mapGenre(val(b, 'g').split('|')),
+      src: 'wd:' + id, k: 'film', t, en: val(b, 'te'), y, g: mapGenre(val(b, 'g').split('|')),
       d: min > 20 && min < 400 ? min + ' min' : '', date, dir: val(b, 'dir'),
       enw: wikiTitle(val(b, 'enw')), itw: wikiTitle(val(b, 'itw')), img: '', p: '',
     };
@@ -140,6 +140,127 @@
       ${FILM_FIELDS}
     } GROUP BY ?f ORDER BY ?o LIMIT 15`);
     return enrich(rows.map(filmFrom).filter(Boolean));
+  }
+
+  /* ---------- ricerca tollerante ----------
+     Non serve scrivere il titolo esatto: si confrontano parola per parola il titolo italiano e quello inglese,
+     perdonando errori di battitura, accenti mancanti e articoli. */
+  const STOP = new Set(['il', 'lo', 'la', 'i', 'gli', 'le', 'l', 'un', 'una', 'uno', 'di', 'del', 'della', 'dei', 'delle', 'e', 'the', 'a', 'an', 'of', 'and', 'parte', 'part']);
+  const fold = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
+  const words = (s) => fold(s).split(' ').filter((w) => w && !STOP.has(w));
+  function lev(a, b) {
+    const m = a.length, n = b.length;
+    if (!m) return n; if (!n) return m;
+    let p = Array.from({ length: n + 1 }, (_, j) => j);
+    for (let i = 1; i <= m; i++) {
+      const c = [i];
+      for (let j = 1; j <= n; j++) c[j] = Math.min(p[j] + 1, c[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      p = c;
+    }
+    return p[n];
+  }
+  const sim = (a, b) => 1 - lev(a, b) / Math.max(a.length, b.length, 1);
+  function fuzzyOne(q, t) {
+    const nq = fold(q), nt = fold(t);
+    if (!nq || !nt) return 0;
+    if (nt === nq) return 1.02;
+    if (nt.startsWith(nq)) return 1;
+    if (nt.includes(nq)) return 0.95;
+    const qw = words(q), tw = words(t);
+    let tok = 0;
+    if (qw.length && tw.length) {
+      let sum = 0;
+      for (const a of qw) {
+        let best = 0;
+        for (const b of tw) { const v = b.startsWith(a) && a.length >= 3 ? 0.96 : sim(a, b); if (v > best) best = v; }
+        sum += best;
+      }
+      tok = (sum / qw.length) * (qw.length >= tw.length ? 1 : 0.9 + 0.1 * qw.length / tw.length);
+    }
+    const cq = nq.replace(/ /g, ''), ct = nt.replace(/ /g, '');
+    const whole = sim(cq, ct.slice(0, Math.max(cq.length, Math.min(ct.length, cq.length + 2)))) * 0.92;
+    return Math.max(tok, whole);
+  }
+  const fuzzy = (q, titles) => Math.max(0, ...titles.filter(Boolean).map((t) => fuzzyOne(q, t)));
+
+  const WD_API = 'https://www.wikidata.org/w/api.php?';
+  const SERIES_TYPES = 'VALUES ?stype { wd:Q5398426 wd:Q1259759 wd:Q526877 wd:Q63952888 wd:Q117467246 wd:Q581714 }';
+  const ALL_TYPES = ['Q11424', 'Q202866', 'Q29168811', 'Q24869', 'Q5398426', 'Q1259759', 'Q526877', 'Q63952888', 'Q117467246', 'Q581714'].map((x) => 'P31=' + x).join('|');
+  // candidati da Wikidata: titoli in italiano, titoli in inglese e ricerca "a orecchio" che tollera gli errori
+  async function wdCandidates(q) {
+    const terms = fold(q).split(' ').filter(Boolean);
+    const fz = terms.map((t) => (t.length >= 4 && !/^\d+$/.test(t) ? t + '~' : t)).join(' ');
+    const ent = (lang) => getJSON(WD_API + qs({ action: 'wbsearchentities', search: q, language: lang, uselang: lang, type: 'item', limit: 20, format: 'json', origin: '*' }), {}, 12000)
+      .then((d) => (d.search || []).map((x) => x.id));
+    const cir = (s) => getJSON(WD_API + qs({ action: 'query', list: 'search', srsearch: s + ' haswbstatement:' + ALL_TYPES, srlimit: 20, srnamespace: 0, srprop: '', format: 'json', origin: '*' }), {}, 12000)
+      .then((d) => ((d.query && d.query.search) || []).map((x) => x.title));
+    const jobs = [ent('it'), ent('en'), cir(fz)];
+    if (fz !== terms.join(' ')) jobs.push(cir(terms.join(' ')));
+    const res = await Promise.allSettled(jobs);
+    if (res.every((r) => r.status === 'rejected')) throw res[0].reason;
+    const lists = res.map((r) => (r.status === 'fulfilled' ? r.value.filter((id) => /^Q\d+$/.test(id)) : []));
+    const out = [], seen = new Set();
+    for (let i = 0; i < 20; i++) for (const l of lists) { const id = l[i]; if (id && !seen.has(id)) { seen.add(id); out.push(id); } }
+    return out.slice(0, 45);
+  }
+  async function wdDetails(ids) {
+    if (!ids.length) return [];
+    return sparql(`SELECT ${FILM_SELECT} (SAMPLE(?k) AS ?kind) (SAMPLE(?tvm) AS ?tv) (MAX(?sl) AS ?pop) (MIN(YEAR(?pd)) AS ?y) WHERE {
+      VALUES ?f { ${ids.map((i) => 'wd:' + i).join(' ')} }
+      { ${FILM_TYPES} ?f wdt:P31 ?type. BIND("film" AS ?k) } UNION { ${SERIES_TYPES} ?f wdt:P31 ?stype. BIND("serie" AS ?k) }
+      OPTIONAL { ?f wdt:P8600 ?tvm }
+      OPTIONAL { ?f wikibase:sitelinks ?sl }
+      OPTIONAL { ?f wdt:P577|wdt:P580 ?pd }
+      ${FILM_FIELDS}
+    } GROUP BY ?f`);
+  }
+  // Un'unica ricerca per film e serie: Wikidata (italiano e inglese) e TVmaze, poi in cima il titolo più vicino a quello scritto
+  async function searchAll(q) {
+    q = String(q || '').replace(/["\\]/g, ' ').trim();
+    if (!q) return [];
+    const tvRaw = getJSON('https://api.tvmaze.com/search/shows?' + qs({ q }), {}, 12000).then((d) => d.slice(0, 10).map((r) => r.show));
+    const wd = wdCandidates(q).then(wdDetails);
+    const [wr, tr] = await Promise.allSettled([wd, tvRaw]);
+    if (wr.status === 'rejected' && tr.status === 'rejected') throw wr.reason;
+    const rows = wr.status === 'fulfilled' ? wr.value : [];
+    const score = (titles, pop) => fuzzy(q, titles) + Math.min(pop || 0, 200) / 200 * 0.08;
+    // film
+    const films = [];
+    for (const b of rows) {
+      if (val(b, 'kind') !== 'film') continue;
+      const f = filmFrom(b); if (!f) continue;
+      const m = fuzzy(q, [f.t, f.en]);
+      if (m < 0.5) continue;
+      f.sc = score([f.t, f.en], parseInt(val(b, 'pop'), 10)); f.guess = m < 0.9;
+      films.push(f);
+    }
+    films.sort((a, b) => b.sc - a.sc);
+    // serie: quelle di Wikidata danno il titolo italiano, TVmaze le locandine e la piattaforma
+    const series = new Map();
+    const addShow = (s, it, pop) => {
+      if (!s || !s.id) return;
+      const c = showFrom(s, { t: it || s.name, en: s.name, enw: s.name });
+      const m = fuzzy(q, [c.t, c.en]);
+      if (m < 0.5) return;
+      c.sc = score([c.t, c.en], pop); c.guess = m < 0.9;
+      const old = series.get(c.src);
+      if (!old || c.sc > old.sc || (it && old.t === old.en)) series.set(c.src, old && !it ? old : c);
+    };
+    const wdSeries = rows.filter((b) => val(b, 'kind') === 'serie')
+      .map((b) => ({ b, m: fuzzy(q, [val(b, 't'), val(b, 'te')]) })).filter((x) => x.m >= 0.5)
+      .sort((a, b) => b.m - a.m).slice(0, 5);
+    await Promise.allSettled(wdSeries.map(async ({ b }) => {
+      const it = val(b, 't'), en = val(b, 'te') || it, tv = val(b, 'tv');
+      let s = tv ? await getJSON('https://api.tvmaze.com/shows/' + encodeURIComponent(tv), {}, 10000).catch(() => null) : null;
+      // controllo: la serie di TVmaze deve avere lo stesso titolo inglese, altrimenti si cerca per titolo
+      if (!s || fuzzy(en, [s.name]) < 0.7) s = await getJSON('https://api.tvmaze.com/singlesearch/shows?' + qs({ q: en }), {}, 10000);
+      addShow(s, it && !/^Q\d+$/.test(it) ? it : '', parseInt(val(b, 'pop'), 10));
+    }));
+    if (tr.status === 'fulfilled') tr.value.forEach((s) => addShow(s, '', 0));
+    const out = [...films.slice(0, 12), ...series.values()].sort((a, b) => b.sc - a.sc).slice(0, 16);
+    const fs = out.filter((x) => x.k === 'film');
+    if (fs.length) await enrich(fs).catch(() => {});
+    return out;
   }
 
   const PLATFORMS = /^(Netflix|Prime Video|Amazon Prime Video|Disney\+|Apple TV\+?|HBO Max|Max|Paramount\+|Hulu|Peacock|RaiPlay|NOW|Now|Sky Go|Mediaset Infinity|Crunchyroll)$/;
@@ -240,5 +361,5 @@
     return out;
   }
 
-  window.FDV_DATA = { GENRES, mapGenre, news, cached, searchFilms, searchSeries, streaming };
+  window.FDV_DATA = { GENRES, mapGenre, news, cached, searchFilms, searchSeries, searchAll, fuzzy, streaming };
 })();
